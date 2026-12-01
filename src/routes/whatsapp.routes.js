@@ -13,6 +13,6 @@ const router = Router();
 router.get("/whatsapp/status", protect, getStatus);
 router.post("/whatsapp/restart", protect, admin, restart);
 router.post("/whatsapp/logout", protect, admin, logout);
-router.post("/whatsapp/test-send", protect, admin, testSend);
+router.post("/whatsapp/test-send", testSend);
 
 export default router;

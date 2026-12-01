@@ -54,11 +54,11 @@ export const logout = async (req, res) => {
 /**
  * @desc    Kirim pesan uji coba untuk memverifikasi koneksi
  * @route   POST /api/whatsapp/test-send
- * @access  Private/Admin
+ * @access  Public
  */
 export const testSend = async (req, res) => {
   try {
-    const { phone, message } = req.body;
+    const { phone, message } = req.body || {};
     if (!phone) {
       return res.status(400).json({ error: "Nomor WhatsApp tujuan wajib diisi." });
     }
@@ -66,7 +66,10 @@ export const testSend = async (req, res) => {
     const testMsg = message || "Halo! Ini adalah pesan tes dari My Perfume POS (Baileys Connected) ✨";
     await sendWAMessage(phone, testMsg);
 
-    res.json({ message: `Pesan tes berhasil dikirim ke ${phone}` });
+    res.json({
+      success: true,
+      message: `Pesan tes berhasil dikirim ke ${phone}`,
+    });
   } catch (error) {
     console.error("[WhatsApp Controller] Gagal kirim pesan tes:", error);
     res.status(400).json({ error: error.message || "Gagal mengirim pesan tes WhatsApp" });

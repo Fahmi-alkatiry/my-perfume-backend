@@ -1,8 +1,8 @@
 // src/services/whatsapp.service.js
 import makeWASocket, {
+  Browsers,
   DisconnectReason,
   useMultiFileAuthState,
-  fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
 } from "@whiskeysockets/baileys";
 import pino from "pino";
@@ -12,6 +12,10 @@ import fs from "fs";
 import { fileURLToPath } from "url";
 import "dotenv/config";
 import { prisma } from "../lib/prisma.js";
+import {
+  getLatestWaWebVersion,
+  invalidateWaVersionCache,
+} from "../utils/wa-version.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -32,6 +36,11 @@ let currentQrImage = null;
 let connectionStatus = "disconnected"; // "disconnected" | "connecting" | "qr_ready" | "connected"
 let connectedUser = null;
 let reconnectTimer = null;
+let reconnectAttempts = 0;
+let consecutive405Count = 0;
+let lastErrorMessage = null;
+
+const MAX_CONSECUTIVE_405 = 5;
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -132,6 +141,35 @@ export const resolvePhoneNumberFromMessage = async (msg, currentAuthState) => {
 };
 
 /**
+ * Membersihkan event listener & menutup socket lama dengan aman
+ */
+const cleanupSocket = () => {
+  if (!sock) return;
+  try {
+    sock.ev.removeAllListeners("connection.update");
+    sock.ev.removeAllListeners("creds.update");
+    sock.ev.removeAllListeners("messages.upsert");
+    sock.end();
+  } catch (e) {
+    // Abaikan error penutupan socket lama
+  }
+  sock = null;
+};
+
+/**
+ * Menjadwalkan reconnect dengan backoff bertahap agar tidak memicu rate-limit Meta
+ */
+const scheduleReconnect = (delayMs, reasonLabel) => {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  console.log(
+    `[WhatsApp/Baileys] Mencoba menghubungkan kembali dalam ${Math.round(delayMs / 1000)} detik (${reasonLabel})...`
+  );
+  reconnectTimer = setTimeout(() => {
+    connectToWhatsApp();
+  }, delayMs);
+};
+
+/**
  * Inisialisasi koneksi Baileys Socket
  */
 export const connectToWhatsApp = async () => {
@@ -151,21 +189,13 @@ export const connectToWhatsApp = async () => {
     const logger = pino({ level: process.env.BAILEYS_LOG_LEVEL || "silent" });
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
     authState = state;
-    const { version, isLatest } = await fetchLatestBaileysVersion();
+    const { version, isLatest, source } = await getLatestWaWebVersion();
 
     console.log(
-      `[WhatsApp/Baileys] Memulai koneksi (WA Version: v${version.join(".")}, Latest: ${isLatest})...`
+      `[WhatsApp/Baileys] Memulai koneksi (WA Version: v${version.join(".")}, Source: ${source}, Latest: ${isLatest})...`
     );
 
-    // Bersihkan instance lama jika masih ada
-    if (sock) {
-      try {
-        sock.ev.removeAllListeners("connection.update");
-        sock.ev.removeAllListeners("creds.update");
-        sock.end();
-      } catch (e) {}
-      sock = null;
-    }
+    cleanupSocket();
 
     sock = makeWASocket({
       version,
@@ -174,7 +204,7 @@ export const connectToWhatsApp = async () => {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys, logger),
       },
-      browser: ["My Perfume POS", "Chrome", "1.0.0"],
+      browser: Browsers.ubuntu("Chrome"),
       generateHighQualityLinkPreview: false,
       syncFullHistory: false,
     });
@@ -186,6 +216,9 @@ export const connectToWhatsApp = async () => {
 
       if (qr) {
         currentQr = qr;
+        consecutive405Count = 0;
+        reconnectAttempts = 0;
+        lastErrorMessage = null;
         try {
           currentQrImage = await QRCode.toDataURL(qr, { width: 320, margin: 2 });
           connectionStatus = "qr_ready";
@@ -215,23 +248,66 @@ export const connectToWhatsApp = async () => {
           return;
         }
 
-        if (!isLoggedOut) {
-          console.log("[WhatsApp/Baileys] Mencoba menghubungkan kembali dalam 5 detik...");
-          if (reconnectTimer) clearTimeout(reconnectTimer);
-          reconnectTimer = setTimeout(() => {
-            connectToWhatsApp();
-          }, 5000);
-        } else {
+        if (isLoggedOut) {
           currentQr = null;
           currentQrImage = null;
+          reconnectAttempts = 0;
+          consecutive405Count = 0;
+          lastErrorMessage = "Sesi perangkat telah logout. Silakan klik Refresh atau Buat QR Baru di Web UI.";
           console.warn(
             "[WhatsApp/Baileys] Sesi perangkat telah logout. Silakan restart di Web UI untuk scan QR baru."
           );
+          return;
         }
+
+        // Penanganan khusus Status 405 (versi WA Web ditolak / handshake gagal):
+        // Invalidate cache versi + backoff bertahap + batas retry untuk cegah IP soft-ban
+        if (statusCode === 405) {
+          consecutive405Count += 1;
+          invalidateWaVersionCache();
+
+          if (consecutive405Count > MAX_CONSECUTIVE_405) {
+            lastErrorMessage =
+              "Koneksi ditolak server WhatsApp (405) berulang kali. Auto-reconnect dihentikan sementara untuk melindungi IP server. Klik Refresh di Web UI untuk mencoba lagi.";
+            console.error(
+              `[WhatsApp/Baileys] Error 405 berulang (${consecutive405Count}x). Auto-reconnect dihentikan sementara agar IP VPS tidak kena rate-limit.`
+            );
+            return;
+          }
+
+          const backoff405Ms = Math.min(
+            10000 * Math.pow(2, consecutive405Count - 1),
+            120000
+          );
+          lastErrorMessage = `Koneksi ditolak sementara (405). Mengambil versi WA Web terbaru & mencoba ulang (${consecutive405Count}/${MAX_CONSECUTIVE_405})...`;
+          scheduleReconnect(
+            backoff405Ms,
+            `405 retry ${consecutive405Count}/${MAX_CONSECUTIVE_405}`
+          );
+          return;
+        }
+
+        // Penanganan disconnect sementara lainnya (mis. 515 restartRequired setelah scan QR, timeout, jaringan)
+        consecutive405Count = 0;
+        reconnectAttempts += 1;
+
+        if (statusCode === DisconnectReason.restartRequired) {
+          scheduleReconnect(1500, "restartRequired");
+          return;
+        }
+
+        const transientBackoffMs = Math.min(
+          5000 * Math.pow(1.5, Math.min(reconnectAttempts - 1, 6)),
+          60000
+        );
+        scheduleReconnect(transientBackoffMs, `attempt #${reconnectAttempts}`);
       } else if (connection === "open") {
         isConnected = true;
         isConnecting = false;
         isManualRestart = false;
+        reconnectAttempts = 0;
+        consecutive405Count = 0;
+        lastErrorMessage = null;
         connectionStatus = "connected";
         currentQr = null;
         currentQrImage = null;
@@ -350,11 +426,14 @@ Nikmati keuntungan menarik:
     isConnecting = false;
     isConnected = false;
     connectionStatus = "disconnected";
+    reconnectAttempts += 1;
+    lastErrorMessage = error?.message || "Gagal menginisialisasi soket WhatsApp";
     console.error("[WhatsApp/Baileys] Gagal menginisialisasi soket:", error);
-    if (reconnectTimer) clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(() => {
-      connectToWhatsApp();
-    }, 5000);
+    const backoffMs = Math.min(
+      5000 * Math.pow(1.5, Math.min(reconnectAttempts - 1, 6)),
+      60000
+    );
+    scheduleReconnect(backoffMs, `init-error #${reconnectAttempts}`);
   }
 };
 
@@ -368,6 +447,7 @@ export const getWhatsAppStatus = () => {
     isConnecting,
     qrImage: currentQrImage,
     user: connectedUser,
+    lastError: lastErrorMessage,
   };
 };
 
@@ -376,27 +456,21 @@ export const getWhatsAppStatus = () => {
  */
 export const restartWhatsApp = async () => {
   if (isConnecting) return;
-  isManualRestart = true;
 
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
 
-  try {
-    if (sock) {
-      sock.ev.removeAllListeners("connection.update");
-      sock.ev.removeAllListeners("creds.update");
-      sock.ev.removeAllListeners("messages.upsert");
-      sock.end();
-      sock = null;
-    }
-  } catch (e) {
-    console.error("[WhatsApp/Baileys] Error ending sock:", e);
-  }
+  cleanupSocket();
+  invalidateWaVersionCache();
 
   isConnected = false;
   isConnecting = false;
+  isManualRestart = false;
+  reconnectAttempts = 0;
+  consecutive405Count = 0;
+  lastErrorMessage = null;
   currentQr = null;
   currentQrImage = null;
   connectionStatus = "connecting";
@@ -424,17 +498,18 @@ export const logoutWhatsApp = async () => {
         sock.logout().catch(() => {}),
         new Promise((resolve) => setTimeout(resolve, 2000)),
       ]);
-      try {
-        sock.end();
-      } catch {}
-      sock = null;
+      cleanupSocket();
     }
   } catch (e) {
     console.error("[WhatsApp/Baileys] Error logging out:", e);
   }
 
+  invalidateWaVersionCache();
   isConnected = false;
   isConnecting = false;
+  reconnectAttempts = 0;
+  consecutive405Count = 0;
+  lastErrorMessage = null;
   currentQr = null;
   currentQrImage = null;
   connectedUser = null;
